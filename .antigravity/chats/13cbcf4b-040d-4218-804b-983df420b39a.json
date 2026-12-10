@@ -4,5 +4,18 @@
   "createdAt": "2026-12-10T19:16:31.868Z",
   "filename": "13cbcf4b-040d-4218-804b-983df420b39a.json",
   "geminiStarted": false,
-  "messages": []
+  "messages": [
+    {
+      "id": "7da25936-2093-4839-bdd2-462049180826",
+      "role": "user",
+      "content": "I have connected my GitHub account and created a repository named \"first-project\".\n\nI have an existing Android game engine project called ZeroNex. Its source code is available as a ZIP archive containing C++20, Kotlin, Java, XML, HTML, CSS, JavaScript, CMake and Gradle files.\n\nBefore making any changes, explain exactly how I can upload and import my existing ZIP source project from my Android phone into this connected GitHub repository.\n\nDo not create a new project or overwrite anything yet. First inspect the connected repository and explain the import process.",
+      "status": "pending",
+      "model": "gemini-3.8-flash-high",
+      "client_type": "gemini-bridge",
+      "parent_message_id": null,
+      "created_at": "2026-12-10T19:21:00.047Z",
+      "sender": "ios",
+      "is_cancelled": false
+    }
+  ]
 }
