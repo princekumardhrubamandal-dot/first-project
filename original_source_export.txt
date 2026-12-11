@@ -1,0 +1,2209 @@
+engine/CMakeLists.txt
+
+cmake_minimum_required(VERSION 3.22.1)
+project(ZeroNex LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+add_library(zeronex_core STATIC
+    src/scene.cpp
+    src/physics2d.cpp
+    src/engine.cpp
+)
+
+target_include_directories(zeronex_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+if(ANDROID)
+    add_library(zeronex_android SHARED
+        src/renderer_gles3.cpp
+        src/jni_bridge.cpp
+    )
+    target_link_libraries(zeronex_android PRIVATE
+        zeronex_core
+        GLESv3
+        EGL
+        android
+        log
+    )
+else()
+    enable_testing()
+    add_executable(zeronex_tests tests/engine_tests.cpp)
+    target_link_libraries(zeronex_tests PRIVATE zeronex_core)
+    add_test(NAME ZeroNexCoreTests COMMAND zeronex_tests)
+endif()
+----------------------------
+engine/include/zeronex/json_min.hpp
+
+#pragma once
+#include <cctype>
+#include <cstdlib>
+#include <iomanip>
+#include <map>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <variant>
+#include <vector>
+
+namespace zeronex {
+
+struct JsonValue;
+using JsonArray = std::vector<JsonValue>;
+using JsonObject = std::map<std::string, JsonValue>;
+
+struct JsonValue {
+    using Storage = std::variant<std::nullptr_t, bool, double, std::string, JsonArray, JsonObject>;
+    Storage data{nullptr};
+
+    JsonValue() = default;
+    JsonValue(std::nullptr_t) : data(nullptr) {}
+    JsonValue(bool b) : data(b) {}
+    JsonValue(int i) : data(static_cast<double>(i)) {}
+    JsonValue(double d) : data(d) {}
+    JsonValue(const char* s) : data(std::string(s ? s : "")) {}
+    JsonValue(std::string s) : data(std::move(s)) {}
+    JsonValue(JsonArray a) : data(std::move(a)) {}
+    JsonValue(JsonObject o) : data(std::move(o)) {}
+
+    bool is_null() const { return std::holds_alternative<std::nullptr_t>(data); }
+    bool is_bool() const { return std::holds_alternative<bool>(data); }
+    bool is_number() const { return std::holds_alternative<double>(data); }
+    bool is_string() const { return std::holds_alternative<std::string>(data); }
+    bool is_array() const { return std::holds_alternative<JsonArray>(data); }
+    bool is_object() const { return std::holds_alternative<JsonObject>(data); }
+
+    bool as_bool(bool def = false) const {
+        return is_bool() ? std::get<bool>(data) : def;
+    }
+    double as_number(double def = 0.0) const {
+        return is_number() ? std::get<double>(data) : def;
+    }
+    float as_float(float def = 0.0f) const {
+        return is_number() ? static_cast<float>(std::get<double>(data)) : def;
+    }
+    int as_int(int def = 0) const {
+        return is_number() ? static_cast<int>(std::get<double>(data)) : def;
+    }
+    std::string as_string(const std::string& def = "") const {
+        return is_string() ? std::get<std::string>(data) : def;
+    }
+    const JsonArray* as_array() const {
+        return is_array() ? &std::get<JsonArray>(data) : nullptr;
+    }
+    const JsonObject* as_object() const {
+        return is_object() ? &std::get<JsonObject>(data) : nullptr;
+    }
+
+    const JsonValue& get(const std::string& key) const {
+        static const JsonValue kNull;
+        if (auto* obj = as_object()) {
+            auto it = obj->find(key);
+            if (it != obj->end()) return it->second;
+        }
+        return kNull;
+    }
+
+    static std::string escape(const std::string& s) {
+        std::ostringstream out;
+        out << '"';
+        for (unsigned char c : s) {
+            switch (c) {
+                case '"': out << "\\\""; break;
+                case '\\': out << "\\\\"; break;
+                case '\b': out << "\\b"; break;
+                case '\f': out << "\\f"; break;
+                case '\n': out << "\\n"; break;
+                case '\r': out << "\\r"; break;
+                case '\t': out << "\\t"; break;
+                default:
+                    if (c < 0x20) {
+                        out << "\\u" << std::hex << std::setw(4) << std::setfill('0') << static_cast<int>(c);
+                    } else {
+                        out << static_cast<char>(c);
+                    }
+            }
+        }
+        out << '"';
+        return out.str();
+    }
+
+    std::string dump() const {
+        if (is_null()) return "null";
+        if (is_bool()) return as_bool() ? "true" : "false";
+        if (is_number()) {
+            std::ostringstream out;
+            out << std::setprecision(7) << as_number();
+            return out.str();
+        }
+        if (is_string()) return escape(as_string());
+        if (is_array()) {
+            std::ostringstream out;
+            out << '[';
+            const auto& arr = std::get<JsonArray>(data);
+            for (size_t i = 0; i < arr.size(); ++i) {
+                if (i > 0) out << ',';
+                out << arr[i].dump();
+            }
+            out << ']';
+            return out.str();
+        }
+        std::ostringstream out;
+        out << '{';
+        const auto& obj = std::get<JsonObject>(data);
+        bool first = true;
+        for (const auto& [k, v] : obj) {
+            if (!first) out << ',';
+            first = false;
+            out << escape(k) << ':' << v.dump();
+        }
+        out << '}';
+        return out.str();
+    }
+};
+
+class JsonParser {
+public:
+    static std::optional<JsonValue> parse(const std::string& input) {
+        JsonParser p(input);
+        auto v = p.parse_value();
+        p.skip_ws();
+        if (!v || p.pos_ != p.src_.size()) return std::nullopt;
+        return v;
+    }
+
+private:
+    explicit JsonParser(const std::string& s) : src_(s) {}
+    const std::string& src_;
+    size_t pos_{0};
+
+    void skip_ws() {
+        while (pos_ < src_.size() && std::isspace(static_cast<unsigned char>(src_[pos_]))) {
+            ++pos_;
+        }
+    }
+
+    bool consume(char c) {
+        skip_ws();
+        if (pos_ < src_.size() && src_[pos_] == c) {
+            ++pos_;
+            return true;
+        }
+        return false;
+    }
+
+    std::optional<JsonValue> parse_value() {
+        skip_ws();
+        if (pos_ >= src_.size()) return std::nullopt;
+        char c = src_[pos_];
+        if (c == '{') return parse_object();
+        if (c == '[') return parse_array();
+        if (c == '"') {
+            auto s = parse_string();
+            return s ? std::optional<JsonValue>(JsonValue(*s)) : std::nullopt;
+        }
+        if (c == 't' && src_.compare(pos_, 4, "true") == 0) { pos_ += 4; return JsonValue(true); }
+        if (c == 'f' && src_.compare(pos_, 5, "false") == 0) { pos_ += 5; return JsonValue(false); }
+        if (c == 'n' && src_.compare(pos_, 4, "null") == 0) { pos_ += 4; return JsonValue(nullptr); }
+        if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) return parse_number();
+        return std::nullopt;
+    }
+
+    std::optional<std::string> parse_string() {
+        if (src_[pos_] != '"') return std::nullopt;
+        ++pos_;
+        std::string out;
+        while (pos_ < src_.size()) {
+            char c = src_[pos_++];
+            if (c == '"') return out;
+            if (c == '\\') {
+                if (pos_ >= src_.size()) return std::nullopt;
+                char e = src_[pos_++];
+                switch (e) {
+                    case '"': out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/': out.push_back('/'); break;
+                    case 'b': out.push_back('\b'); break;
+                    case 'f': out.push_back('\f'); break;
+                    case 'n': out.push_back('\n'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case 't': out.push_back('\t'); break;
+                    default: out.push_back(e); break;
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        return std::nullopt;
+    }
+
+    std::optional<JsonValue> parse_number() {
+        const char* start = src_.c_str() + pos_;
+        char* end = nullptr;
+        double val = std::strtod(start, &end);
+        if (end == start) return std::nullopt;
+        pos_ = static_cast<size_t>(end - src_.c_str());
+        return JsonValue(val);
+    }
+
+    std::optional<JsonValue> parse_array() {
+        ++pos_;
+        JsonArray arr;
+        if (consume(']')) return JsonValue(std::move(arr));
+        while (true) {
+            auto v = parse_value();
+            if (!v) return std::nullopt;
+            arr.push_back(std::move(*v));
+            if (consume(']')) return JsonValue(std::move(arr));
+            if (!consume(',')) return std::nullopt;
+        }
+    }
+
+    std::optional<JsonValue> parse_object() {
+        ++pos_;
+        JsonObject obj;
+        if (consume('}')) return JsonValue(std::move(obj));
+        while (true) {
+            skip_ws();
+            if (pos_ >= src_.size() || src_[pos_] != '"') return std::nullopt;
+            auto k = parse_string();
+            if (!k || !consume(':')) return std::nullopt;
+            auto v = parse_value();
+            if (!v) return std::nullopt;
+            obj[*k] = std::move(*v);
+            if (consume('}')) return JsonValue(std::move(obj));
+            if (!consume(',')) return std::nullopt;
+        }
+    }
+};
+
+} // namespace zeronex
+-----------------------------------
+engine/include/zeronex/math.hpp
+
+#pragma once
+#include <cmath>
+#include <array>
+
+namespace zeronex {
+
+struct Vec2 {
+    float x{0.0f}, y{0.0f};
+    Vec2 operator+(const Vec2& o) const { return {x + o.x, y + o.y}; }
+    Vec2 operator-(const Vec2& o) const { return {x - o.x, y - o.y}; }
+    Vec2 operator*(float s) const { return {x * s, y * s}; }
+};
+
+struct Vec3 {
+    float x{0.0f}, y{0.0f}, z{0.0f};
+    Vec3 operator+(const Vec3& o) const { return {x + o.x, y + o.y, z + o.z}; }
+    Vec3 operator-(const Vec3& o) const { return {x - o.x, y - o.y, z - o.z}; }
+    Vec3 operator*(float s) const { return {x * s, y * s, z * s}; }
+
+    static float dot(const Vec3& a, const Vec3& b) {
+        return a.x * b.x + a.y * b.y + a.z * b.z;
+    }
+    static Vec3 cross(const Vec3& a, const Vec3& b) {
+        return {
+            a.y * b.z - a.z * b.y,
+            a.z * b.x - a.x * b.z,
+            a.x * b.y - a.y * b.x
+        };
+    }
+    Vec3 normalized() const {
+        float len = std::sqrt(x * x + y * y + z * z);
+        if (len < 1e-6f) return {0.0f, 0.0f, 0.0f};
+        return {x / len, y / len, z / len};
+    }
+};
+
+struct Color {
+    float r{1.0f}, g{1.0f}, b{1.0f}, a{1.0f};
+};
+
+struct Mat4 {
+    std::array<float, 16> m{};
+
+    static Mat4 identity() {
+        Mat4 out{};
+        out.m[0] = out.m[5] = out.m[10] = out.m[15] = 1.0f;
+        return out;
+    }
+
+    static Mat4 multiply(const Mat4& a, const Mat4& b) {
+        Mat4 r{};
+        for (int c = 0; c < 4; ++c) {
+            for (int row = 0; row < 4; ++row) {
+                r.m[c * 4 + row] =
+                    a.m[0 * 4 + row] * b.m[c * 4 + 0] +
+                    a.m[1 * 4 + row] * b.m[c * 4 + 1] +
+                    a.m[2 * 4 + row] * b.m[c * 4 + 2] +
+                    a.m[3 * 4 + row] * b.m[c * 4 + 3];
+            }
+        }
+        return r;
+    }
+
+    static Mat4 trs(const Vec3& pos, const Vec3& rotDeg, const Vec3& scale) {
+        constexpr float kDegToRad = 3.1415926535f / 180.0f;
+        float rx = rotDeg.x * kDegToRad;
+        float ry = rotDeg.y * kDegToRad;
+        float rz = rotDeg.z * kDegToRad;
+
+        float cx = std::cos(rx), sx = std::sin(rx);
+        float cy = std::cos(ry), sy = std::sin(ry);
+        float cz = std::cos(rz), sz = std::sin(rz);
+
+        Mat4 mz = identity();
+        mz.m[0] = cz; mz.m[4] = -sz;
+        mz.m[1] = sz; mz.m[5] = cz;
+
+        Mat4 my = identity();
+        my.m[0] = cy; my.m[8] = sy;
+        my.m[2] = -sy; my.m[10] = cy;
+
+        Mat4 mx = identity();
+        mx.m[5] = cx; mx.m[9] = -sx;
+        mx.m[6] = sx; mx.m[10] = cx;
+
+        Mat4 rot = multiply(mz, multiply(my, mx));
+        rot.m[0] *= scale.x; rot.m[1] *= scale.x; rot.m[2] *= scale.x;
+        rot.m[4] *= scale.y; rot.m[5] *= scale.y; rot.m[6] *= scale.y;
+        rot.m[8] *= scale.z; rot.m[9] *= scale.z; rot.m[10] *= scale.z;
+
+        rot.m[12] = pos.x;
+        rot.m[13] = pos.y;
+        rot.m[14] = pos.z;
+        return rot;
+    }
+
+    static Mat4 perspective(float fovDeg, float aspect, float zNear, float zFar) {
+        float f = 1.0f / std::tan((fovDeg * 0.5f) * 3.1415926535f / 180.0f);
+        Mat4 out{};
+        out.m[0] = f / (aspect > 0.01f ? aspect : 1.0f);
+        out.m[5] = f;
+        out.m[10] = (zFar + zNear) / (zNear - zFar);
+        out.m[11] = -1.0f;
+        out.m[14] = (2.0f * zFar * zNear) / (zNear - zFar);
+        return out;
+    }
+
+    static Mat4 look_at(const Vec3& eye, const Vec3& target, const Vec3& up) {
+        Vec3 f = (target - eye).normalized();
+        Vec3 s = Vec3::cross(f, up).normalized();
+        Vec3 u = Vec3::cross(s, f);
+        Mat4 out = identity();
+        out.m[0] = s.x; out.m[4] = s.y; out.m[8] = s.z;
+        out.m[1] = u.x; out.m[5] = u.y; out.m[9] = u.z;
+        out.m[2] = -f.x; out.m[6] = -f.y; out.m[10] = -f.z;
+        out.m[12] = -Vec3::dot(s, eye);
+        out.m[13] = -Vec3::dot(u, eye);
+        out.m[14] = Vec3::dot(f, eye);
+        return out;
+    }
+};
+
+} // namespace zeronex
+-----------------------------------
+engine/include/zeronex/scene.hpp
+
+#pragma once
+#include "json_min.hpp"
+#include "math.hpp"
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace zeronex {
+
+enum class PrimitiveKind {
+    Sprite2D = 0,
+    Box3D = 1,
+    GroundPlane = 2
+};
+
+enum class BodyType {
+    None = 0,
+    Static = 1,
+    Dynamic = 2,
+    Kinematic = 3
+};
+
+struct LogicRule {
+    std::string trigger{"OnUpdate"};   // OnStart | OnUpdate | OnTouchTap | OnCollision
+    std::string action{"None"};       // RotateY | JumpImpulse | MoveHorizontal | BounceColor | PatrolX
+    float paramA{0.0f};
+    float paramB{0.0f};
+};
+
+struct Entity {
+    uint32_t id{1};
+    uint32_t parentId{0};
+    std::string name{"Entity"};
+    bool active{true};
+
+    Vec3 position{0.0f, 0.0f, 0.0f};
+    Vec3 rotation{0.0f, 0.0f, 0.0f};
+    Vec3 scale{1.0f, 1.0f, 1.0f};
+
+    PrimitiveKind kind{PrimitiveKind::Box3D};
+    Color color{0.0f, 0.83f, 1.0f, 1.0f};
+
+    BodyType bodyType{BodyType::None};
+    Vec2 velocity{0.0f, 0.0f};
+    float mass{1.0f};
+    float restitution{0.35f};
+    bool isTrigger{false};
+    bool grounded{false};
+
+    std::vector<LogicRule> logic;
+};
+
+struct Scene {
+    std::string name{"MainScene"};
+    std::string mode{"Hybrid2D3D"}; // 2D | 3D | Hybrid2D3D
+    Color skyColor{0.04f, 0.06f, 0.11f, 1.0f};
+    Vec3 cameraPos{0.0f, 2.2f, 9.5f};
+    Vec3 cameraTarget{0.0f, 0.4f, 0.0f};
+    float gravityY{-14.0f};
+    uint32_t nextEntityId{1};
+    std::vector<Entity> entities;
+
+    Entity* find_by_id(uint32_t id);
+    const Entity* find_by_id(uint32_t id) const;
+    Entity& add_entity(const std::string& entityName, PrimitiveKind kind);
+    bool remove_entity(uint32_t id);
+
+    JsonValue to_json() const;
+    static Scene from_json(const JsonValue& j);
+    static Scene create_default_hybrid_demo();
+};
+
+} // namespace zeronex
+-----------------------------------
+engine/src/scene.cpp
+
+#include "zeronex/scene.hpp"
+#include <algorithm>
+
+namespace zeronex {
+
+namespace {
+std::string kind_to_str(PrimitiveKind k) {
+    switch (k) {
+        case PrimitiveKind::Sprite2D: return "Sprite2D";
+        case PrimitiveKind::GroundPlane: return "GroundPlane";
+        default: return "Box3D";
+    }
+}
+
+PrimitiveKind str_to_kind(const std::string& s) {
+    if (s == "Sprite2D") return PrimitiveKind::Sprite2D;
+    if (s == "GroundPlane") return PrimitiveKind::GroundPlane;
+    return PrimitiveKind::Box3D;
+}
+
+std::string body_to_str(BodyType b) {
+    switch (b) {
+        case BodyType::Static: return "Static";
+        case BodyType::Dynamic: return "Dynamic";
+        case BodyType::Kinematic: return "Kinematic";
+        default: return "None";
+    }
+}
+
+BodyType str_to_body(const std::string& s) {
+    if (s == "Static") return BodyType::Static;
+    if (s == "Dynamic") return BodyType::Dynamic;
+    if (s == "Kinematic") return BodyType::Kinematic;
+    return BodyType::None;
+}
+
+JsonValue vec3_to_json(const Vec3& v) {
+    return JsonArray{v.x, v.y, v.z};
+}
+
+Vec3 json_to_vec3(const JsonValue& j, Vec3 def) {
+    if (auto* a = j.as_array(); a && a->size() >= 3) {
+        return {(*a)[0].as_float(def.x), (*a)[1].as_float(def.y), (*a)[2].as_float(def.z)};
+    }
+    return def;
+}
+
+JsonValue color_to_json(const Color& c) {
+    return JsonArray{c.r, c.g, c.b, c.a};
+}
+
+Color json_to_color(const JsonValue& j, Color def) {
+    if (auto* a = j.as_array(); a && a->size() >= 4) {
+        return {(*a)[0].as_float(def.r), (*a)[1].as_float(def.g), (*a)[2].as_float(def.b), (*a)[3].as_float(def.a)};
+    }
+    return def;
+}
+} // namespace
+
+Entity* Scene::find_by_id(uint32_t id) {
+    for (auto& e : entities) {
+        if (e.id == id) return &e;
+    }
+    return nullptr;
+}
+
+const Entity* Scene::find_by_id(uint32_t id) const {
+    for (const auto& e : entities) {
+        if (e.id == id) return &e;
+    }
+    return nullptr;
+}
+
+Entity& Scene::add_entity(const std::string& entityName, PrimitiveKind kind) {
+    Entity e;
+    e.id = nextEntityId++;
+    e.name = entityName;
+    e.kind = kind;
+    entities.push_back(e);
+    return entities.back();
+}
+
+bool Scene::remove_entity(uint32_t id) {
+    auto it = std::remove_if(entities.begin(), entities.end(), [id](const Entity& e) {
+        return e.id == id;
+    });
+    if (it == entities.end()) return false;
+    entities.erase(it, entities.end());
+    return true;
+}
+
+JsonValue Scene::to_json() const {
+    JsonObject root;
+    root["formatVersion"] = 1;
+    root["name"] = name;
+    root["mode"] = mode;
+    root["skyColor"] = color_to_json(skyColor);
+    root["cameraPos"] = vec3_to_json(cameraPos);
+    root["cameraTarget"] = vec3_to_json(cameraTarget);
+    root["gravityY"] = gravityY;
+    root["nextEntityId"] = static_cast<int>(nextEntityId);
+
+    JsonArray arr;
+    for (const auto& e : entities) {
+        JsonObject je;
+        je["id"] = static_cast<int>(e.id);
+        je["parentId"] = static_cast<int>(e.parentId);
+        je["name"] = e.name;
+        je["active"] = e.active;
+        je["position"] = vec3_to_json(e.position);
+        je["rotation"] = vec3_to_json(e.rotation);
+        je["scale"] = vec3_to_json(e.scale);
+        je["kind"] = kind_to_str(e.kind);
+        je["color"] = color_to_json(e.color);
+        je["bodyType"] = body_to_str(e.bodyType);
+        je["velocity"] = JsonArray{e.velocity.x, e.velocity.y};
+        je["mass"] = e.mass;
+        je["restitution"] = e.restitution;
+        je["isTrigger"] = e.isTrigger;
+
+        JsonArray rules;
+        for (const auto& r : e.logic) {
+            JsonObject jr;
+            jr["trigger"] = r.trigger;
+            jr["action"] = r.action;
+            jr["paramA"] = r.paramA;
+            jr["paramB"] = r.paramB;
+            rules.push_back(std::move(jr));
+        }
+        je["logic"] = std::move(rules);
+        arr.push_back(std::move(je));
+    }
+    root["entities"] = std::move(arr);
+    return JsonValue(std::move(root));
+}
+
+Scene Scene::from_json(const JsonValue& j) {
+    Scene s;
+    s.name = j.get("name").as_string("MainScene");
+    s.mode = j.get("mode").as_string("Hybrid2D3D");
+    s.skyColor = json_to_color(j.get("skyColor"), s.skyColor);
+    s.cameraPos = json_to_vec3(j.get("cameraPos"), s.cameraPos);
+    s.cameraTarget = json_to_vec3(j.get("cameraTarget"), s.cameraTarget);
+    s.gravityY = j.get("gravityY").as_float(-14.0f);
+    s.nextEntityId = static_cast<uint32_t>(std::max(1, j.get("nextEntityId").as_int(1)));
+
+    uint32_t maxId = 0;
+    if (auto* arr = j.get("entities").as_array()) {
+        for (const auto& item : *arr) {
+            Entity e;
+            e.id = static_cast<uint32_t>(std::max(1, item.get("id").as_int(1)));
+            maxId = std::max(maxId, e.id);
+            e.parentId = static_cast<uint32_t>(std::max(0, item.get("parentId").as_int(0)));
+            e.name = item.get("name").as_string("Entity");
+            e.active = item.get("active").as_bool(true);
+            e.position = json_to_vec3(item.get("position"), e.position);
+            e.rotation = json_to_vec3(item.get("rotation"), e.rotation);
+            e.scale = json_to_vec3(item.get("scale"), e.scale);
+            e.kind = str_to_kind(item.get("kind").as_string("Box3D"));
+            e.color = json_to_color(item.get("color"), e.color);
+            e.bodyType = str_to_body(item.get("bodyType").as_string("None"));
+            if (auto* va = item.get("velocity").as_array(); va && va->size() >= 2) {
+                e.velocity = {(*va)[0].as_float(0.0f), (*va)[1].as_float(0.0f)};
+            }
+            e.mass = item.get("mass").as_float(1.0f);
+            e.restitution = item.get("restitution").as_float(0.35f);
+            e.isTrigger = item.get("isTrigger").as_bool(false);
+
+            if (auto* la = item.get("logic").as_array()) {
+                for (const auto& rItem : *la) {
+                    LogicRule r;
+                    r.trigger = rItem.get("trigger").as_string("OnUpdate");
+                    r.action = rItem.get("action").as_string("None");
+                    r.paramA = rItem.get("paramA").as_float(0.0f);
+                    r.paramB = rItem.get("paramB").as_float(0.0f);
+                    e.logic.push_back(std::move(r));
+                }
+            }
+            s.entities.push_back(std::move(e));
+        }
+    }
+    if (s.nextEntityId <= maxId) s.nextEntityId = maxId + 1;
+    return s;
+}
+
+Scene Scene::create_default_hybrid_demo() {
+    Scene s;
+    s.name = "NeonHopperDemo";
+    s.mode = "Hybrid2D3D";
+
+    Entity& floor = s.add_entity("NeonFloor", PrimitiveKind::GroundPlane);
+    floor.position = {0.0f, -2.0f, 0.0f};
+    floor.scale = {10.0f, 0.6f, 4.0f};
+    floor.color = {0.10f, 0.16f, 0.25f, 1.0f};
+    floor.bodyType = BodyType::Static;
+
+    Entity& player = s.add_entity("PlayerCube", PrimitiveKind::Box3D);
+    player.position = {-1.8f, 1.5f, 0.0f};
+    player.scale = {0.9f, 0.9f, 0.9f};
+    player.color = {0.0f, 0.83f, 1.0f, 1.0f};
+    player.bodyType = BodyType::Dynamic;
+    player.restitution = 0.45f;
+    player.logic.push_back({"OnTouchTap", "JumpImpulse", 7.2f, 0.0f});
+    player.logic.push_back({"OnUpdate", "RotateY", 45.0f, 0.0f});
+
+    Entity& platform = s.add_entity("PatrolPlatform", PrimitiveKind::Box3D);
+    platform.position = {1.8f, -0.4f, 0.0f};
+    platform.scale = {2.2f, 0.45f, 1.4f};
+    platform.color = {0.18f, 0.92f, 0.68f, 1.0f};
+    platform.bodyType = BodyType::Kinematic;
+    platform.logic.push_back({"OnUpdate", "PatrolX", 1.8f, 1.5f});
+
+    Entity& badge2d = s.add_entity("HUD_SpriteMarker", PrimitiveKind::Sprite2D);
+    badge2d.position = {0.0f, 2.3f, -1.5f};
+    badge2d.scale = {1.4f, 0.5f, 1.0f};
+    badge2d.color = {1.0f, 0.42f, 0.62f, 1.0f};
+    badge2d.logic.push_back({"OnCollision", "BounceColor", 0.0f, 0.0f});
+
+    return s;
+}
+
+} // namespace zeronex
+-----------------------------------
+engine/include/zeronex/physics2d.hpp & engine/src/physics2d.cpp
+
+// engine/include/zeronex/physics2d.hpp
+#pragma once
+#include "scene.hpp"
+#include <utility>
+#include <vector>
+
+namespace zeronex {
+
+struct CollisionEvent {
+    uint32_t entityA{0};
+    uint32_t entityB{0};
+    bool isTrigger{false};
+};
+
+class Physics2DWorld {
+public:
+    std::vector<CollisionEvent> step(Scene& scene, float dt);
+};
+
+} // namespace zeronex
+-----------------------------------
+// engine/src/physics2d.cpp
+#include "zeronex/physics2d.hpp"
+#include <algorithm>
+#include <cmath>
+
+namespace zeronex {
+
+std::vector<CollisionEvent> Physics2DWorld::step(Scene& scene, float dt) {
+    std::vector<CollisionEvent> events;
+    if (dt <= 0.0f) return events;
+
+    const float clampedDt = std::min(dt, 0.05f);
+
+    for (auto& e : scene.entities) {
+        if (!e.active) continue;
+        e.grounded = false;
+        if (e.bodyType == BodyType::Dynamic) {
+            e.velocity.y += scene.gravityY * clampedDt;
+            e.position.x += e.velocity.x * clampedDt;
+            e.position.y += e.velocity.y * clampedDt;
+        }
+    }
+
+    const size_t n = scene.entities.size();
+    for (size_t i = 0; i < n; ++i) {
+        Entity& a = scene.entities[i];
+        if (!a.active || a.bodyType == BodyType::None) continue;
+
+        for (size_t j = i + 1; j < n; ++j) {
+            Entity& b = scene.entities[j];
+            if (!b.active || b.bodyType == BodyType::None) continue;
+            if (a.bodyType != BodyType::Dynamic && b.bodyType != BodyType::Dynamic) continue;
+
+            const float halfAx = std::abs(a.scale.x) * 0.5f;
+            const float halfAy = std::abs(a.scale.y) * 0.5f;
+            const float halfBx = std::abs(b.scale.x) * 0.5f;
+            const float halfBy = std::abs(b.scale.y) * 0.5f;
+
+            const float dx = b.position.x - a.position.x;
+            const float dy = b.position.y - a.position.y;
+            const float overlapX = (halfAx + halfBx) - std::abs(dx);
+            const float overlapY = (halfAy + halfBy) - std::abs(dy);
+
+            if (overlapX > 0.0f && overlapY > 0.0f) {
+                const bool trig = a.isTrigger || b.isTrigger;
+                events.push_back({a.id, b.id, trig});
+                if (trig) continue;
+
+                auto resolve = [&](Entity& dyn, const Entity& other, float signX, float signY) {
+                    if (overlapX < overlapY) {
+                        dyn.position.x += signX * overlapX;
+                        dyn.velocity.x = -dyn.velocity.x * std::max(dyn.restitution, other.restitution);
+                    } else {
+                        dyn.position.y += signY * overlapY;
+                        if (signY > 0.0f && dyn.velocity.y < 0.0f) {
+                            dyn.grounded = true;
+                        }
+                        if (std::abs(dyn.velocity.y) < 0.55f) {
+                            dyn.velocity.y = 0.0f;
+                        } else {
+                            dyn.velocity.y = -dyn.velocity.y * std::max(dyn.restitution, other.restitution);
+                        }
+                    }
+                };
+
+                if (a.bodyType == BodyType::Dynamic && b.bodyType != BodyType::Dynamic) {
+                    resolve(a, b, dx > 0.0f ? -1.0f : 1.0f, dy > 0.0f ? -1.0f : 1.0f);
+                } else if (b.bodyType == BodyType::Dynamic && a.bodyType != BodyType::Dynamic) {
+                    resolve(b, a, dx > 0.0f ? 1.0f : -1.0f, dy > 0.0f ? 1.0f : -1.0f);
+                } else {
+                    const float push = overlapY * 0.5f;
+                    if (dy > 0.0f) {
+                        a.position.y -= push;
+                        b.position.y += push;
+                    } else {
+                        a.position.y += push;
+                        b.position.y -= push;
+                    }
+                }
+            }
+        }
+    }
+    return events;
+}
+
+} // namespace zeronex
+-------------------------------------------------
+engine/include/zeronex/renderer.hpp & engine/src/renderer_gles3.cpp
+
+// engine/include/zeronex/renderer.hpp
+#pragma once
+#include "scene.hpp"
+#include <cstdint>
+
+namespace zeronex {
+
+enum class QualityPreset {
+    VeryLow = 0,
+    Low = 1,
+    Medium = 2,
+    High = 3,
+    Ultra = 4
+};
+
+struct RenderStats {
+    uint32_t drawCalls{0};
+    uint32_t renderedEntities{0};
+    float resolutionScale{1.0f};
+    int renderWidth{0};
+    int renderHeight{0};
+};
+
+class IRenderer {
+public:
+    virtual ~IRenderer() = default;
+    virtual bool initialize() = 0;
+    virtual void resize(int width, int height) = 0;
+    virtual void set_quality(QualityPreset preset) = 0;
+    virtual RenderStats render(const Scene& scene, uint32_t selectedEntityId) = 0;
+    virtual void shutdown() = 0;
+};
+
+class NullRenderer final : public IRenderer {
+public:
+    bool initialize() override { return true; }
+    void resize(int width, int height) override { w_ = width; h_ = height; }
+    void set_quality(QualityPreset preset) override { preset_ = preset; }
+    RenderStats render(const Scene& scene, uint32_t) override {
+        return {static_cast<uint32_t>(scene.entities.size()), static_cast<uint32_t>(scene.entities.size()), 1.0f, w_, h_};
+    }
+    void shutdown() override {}
+private:
+    int w_{720}, h_{1280};
+    QualityPreset preset_{QualityPreset::Low};
+};
+
+} // namespace zeronex
+-------------------
+// engine/src/renderer_gles3.cpp
+#include "zeronex/renderer.hpp"
+#include <GLES3/gl3.h>
+#include <algorithm>
+#include <vector>
+
+namespace zeronex {
+
+namespace {
+constexpr const char* kVertexShader = R"(#version 300 es
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+uniform mat4 uMVP;
+uniform mat4 uModel;
+out vec3 vNormal;
+void main() {
+    vNormal = mat3(uModel) * aNormal;
+    gl_Position = uMVP * vec4(aPos, 1.0);
+}
+)";
+
+constexpr const char* kFragmentShader = R"(#version 300 es
+precision mediump float;
+in vec3 vNormal;
+uniform vec4 uColor;
+uniform float uHighlight;
+out vec4 FragColor;
+void main() {
+    vec3 n = normalize(vNormal);
+    vec3 lightDir = normalize(vec3(0.45, 0.85, 0.65));
+    float diff = max(dot(n, lightDir), 0.0) * 0.72 + 0.28;
+    vec3 col = uColor.rgb * diff + vec3(0.0, 0.35, 0.45) * uHighlight;
+    FragColor = vec4(col, uColor.a);
+}
+)";
+
+GLuint compile_shader(GLenum type, const char* src) {
+    GLuint sh = glCreateShader(type);
+    glShaderSource(sh, 1, &src, nullptr);
+    glCompileShader(sh);
+    GLint ok = 0;
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        glDeleteShader(sh);
+        return 0;
+    }
+    return sh;
+}
+
+// 36-vertex unit cube (position + normal)
+constexpr float kCubeVertices[] = {
+    // Front (+Z)
+    -0.5f,-0.5f, 0.5f,  0, 0, 1,   0.5f,-0.5f, 0.5f,  0, 0, 1,   0.5f, 0.5f, 0.5f,  0, 0, 1,
+    -0.5f,-0.5f, 0.5f,  0, 0, 1,   0.5f, 0.5f, 0.5f,  0, 0, 1,  -0.5f, 0.5f, 0.5f,  0, 0, 1,
+    // Back (-Z)
+     0.5f,-0.5f,-0.5f,  0, 0,-1,  -0.5f,-0.5f,-0.5f,  0, 0,-1,  -0.5f, 0.5f,-0.5f,  0, 0,-1,
+     0.5f,-0.5f,-0.5f,  0, 0,-1,  -0.5f, 0.5f,-0.5f,  0, 0,-1,   0.5f, 0.5f,-0.5f,  0, 0,-1,
+    // Left (-X)
+    -0.5f,-0.5f,-0.5f, -1, 0, 0,  -0.5f,-0.5f, 0.5f, -1, 0, 0,  -0.5f, 0.5f, 0.5f, -1, 0, 0,
+    -0.5f,-0.5f,-0.5f, -1, 0, 0,  -0.5f, 0.5f, 0.5f, -1, 0, 0,  -0.5f, 0.5f,-0.5f, -1, 0, 0,
+    // Right (+X)
+     0.5f,-0.5f, 0.5f,  1, 0, 0,   0.5f,-0.5f,-0.5f,  1, 0, 0,   0.5f, 0.5f,-0.5f,  1, 0, 0,
+     0.5f,-0.5f, 0.5f,  1, 0, 0,   0.5f, 0.5f,-0.5f,  1, 0, 0,   0.5f, 0.5f, 0.5f,  1, 0, 0,
+    // Top (+Y)
+    -0.5f, 0.5f, 0.5f,  0, 1, 0,   0.5f, 0.5f, 0.5f,  0, 1, 0,   0.5f, 0.5f,-0.5f,  0, 1, 0,
+    -0.5f, 0.5f, 0.5f,  0, 1, 0,   0.5f, 0.5f,-0.5f,  0, 1, 0,  -0.5f, 0.5f,-0.5f,  0, 1, 0,
+    // Bottom (-Y)
+    -0.5f,-0.5f,-0.5f,  0,-1, 0,   0.5f,-0.5f,-0.5f,  0,-1, 0,   0.5f,-0.5f, 0.5f,  0,-1, 0,
+    -0.5f,-0.5f,-0.5f,  0,-1, 0,   0.5f,-0.5f, 0.5f,  0,-1, 0,  -0.5f,-0.5f, 0.5f,  0,-1, 0,
+};
+} // namespace
+
+class Gles3Renderer final : public IRenderer {
+public:
+    bool initialize() override {
+        shutdown();
+        GLuint vs = compile_shader(GL_VERTEX_SHADER, kVertexShader);
+        GLuint fs = compile_shader(GL_FRAGMENT_SHADER, kFragmentShader);
+        if (!vs || !fs) return false;
+
+        program_ = glCreateProgram();
+        glAttachShader(program_, vs);
+        glAttachShader(program_, fs);
+        glLinkProgram(program_);
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+
+        GLint linked = 0;
+        glGetProgramiv(program_, GL_LINK_STATUS, &linked);
+        if (!linked) {
+            shutdown();
+            return false;
+        }
+
+        uMVP_ = glGetUniformLocation(program_, "uMVP");
+        uModel_ = glGetUniformLocation(program_, "uModel");
+        uColor_ = glGetUniformLocation(program_, "uColor");
+        uHighlight_ = glGetUniformLocation(program_, "uHighlight");
+
+        glGenVertexArrays(1, &vao_);
+        glGenBuffers(1, &vbo_);
+        glBindVertexArray(vao_);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(kCubeVertices), kCubeVertices, GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), nullptr);
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), reinterpret_cast<void*>(3 * sizeof(float)));
+        glBindVertexArray(0);
+
+        glEnable(GL_DEPTH_TEST);
+        glEnable(GL_CULL_FACE);
+        glCullFace(GL_BACK);
+        return true;
+    }
+
+    void resize(int width, int height) override {
+        width_ = std::max(1, width);
+        height_ = std::max(1, height);
+    }
+
+    void set_quality(QualityPreset preset) override {
+        preset_ = preset;
+        switch (preset) {
+            case QualityPreset::VeryLow: scale_ = 0.60f; break;
+            case QualityPreset::Low:     scale_ = 0.75f; break;
+            case QualityPreset::Medium:  scale_ = 0.85f; break;
+            case QualityPreset::High:    scale_ = 1.00f; break;
+            case QualityPreset::Ultra:   scale_ = 1.00f; break;
+        }
+    }
+
+    RenderStats render(const Scene& scene, uint32_t selectedEntityId) override {
+        RenderStats stats;
+        stats.resolutionScale = scale_;
+        stats.renderWidth = width_;
+        stats.renderHeight = height_;
+
+        if (!program_) return stats;
+
+        glViewport(0, 0, width_, height_);
+        glClearColor(scene.skyColor.r, scene.skyColor.g, scene.skyColor.b, scene.skyColor.a);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+        const float aspect = static_cast<float>(width_) / static_cast<float>(std::max(1, height_));
+        const Mat4 proj = Mat4::perspective(55.0f, aspect, 0.1f, 120.0f);
+        const Mat4 view = Mat4::look_at(scene.cameraPos, scene.cameraTarget, {0.0f, 1.0f, 0.0f});
+        const Mat4 vp = Mat4::multiply(proj, view);
+
+        glUseProgram(program_);
+        glBindVertexArray(vao_);
+
+        for (const auto& e : scene.entities) {
+            if (!e.active) continue;
+            Vec3 renderScale = e.scale;
+            if (e.kind == PrimitiveKind::Sprite2D) {
+                renderScale.z = 0.08f; // Flat 2D quad card inside hybrid space
+            }
+            const Mat4 model = Mat4::trs(e.position, e.rotation, renderScale);
+            const Mat4 mvp = Mat4::multiply(vp, model);
+
+            glUniformMatrix4fv(uMVP_, 1, GL_FALSE, mvp.m.data());
+            glUniformMatrix4fv(uModel_, 1, GL_FALSE, model.m.data());
+            glUniform4f(uColor_, e.color.r, e.color.g, e.color.b, e.color.a);
+            glUniform1f(uHighlight_, e.id == selectedEntityId ? 1.0f : 0.0f);
+
+            glDrawArrays(GL_TRIANGLES, 0, 36);
+            ++stats.drawCalls;
+            ++stats.renderedEntities;
+        }
+
+        glBindVertexArray(0);
+        return stats;
+    }
+
+    void shutdown() override {
+        if (vbo_) { glDeleteBuffers(1, &vbo_); vbo_ = 0; }
+        if (vao_) { glDeleteVertexArrays(1, &vao_); vao_ = 0; }
+        if (program_) { glDeleteProgram(program_); program_ = 0; }
+    }
+
+private:
+    GLuint program_{0}, vao_{0}, vbo_{0};
+    GLint uMVP_{-1}, uModel_{-1}, uColor_{-1}, uHighlight_{-1};
+    int width_{720}, height_{1280};
+    QualityPreset preset_{QualityPreset::Low};
+    float scale_{0.75f};
+};
+
+IRenderer* create_gles3_renderer() {
+    return new Gles3Renderer();
+}
+
+} // namespace zeronex
+-------------------------
+engine/include/zeronex/engine.hpp & engine/src/engine.cpp
+
+// engine/include/zeronex/engine.hpp
+#pragma once
+#include "physics2d.hpp"
+#include "renderer.hpp"
+#include "scene.hpp"
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+
+namespace zeronex {
+
+class Engine {
+public:
+    explicit Engine(std::unique_ptr<IRenderer> renderer);
+
+    bool init(bool isLowRamDevice);
+    void resize(int width, int height);
+    void shutdown();
+
+    // Returns JSON status frame snapshot (FPS, RAM KB, selected entity, play mode)
+    std::string step(float dt);
+    void on_touch(int action, float x, float y);
+    std::string dispatch_json(const std::string& cmdJson);
+
+    // Direct C++ accessors for automated unit testing
+    Scene& active_scene() { return scene_; }
+    bool is_playing() const { return playing_; }
+    bool undo();
+    bool redo();
+
+private:
+    void push_undo_snapshot();
+    void apply_logic(float dt, const std::vector<CollisionEvent>& collisions, bool tapped);
+    long read_rss_kb() const;
+
+    std::unique_ptr<IRenderer> renderer_;
+    Physics2DWorld physics_;
+    Scene scene_;
+    Scene editSnapshot_;
+
+    bool playing_{false};
+    bool paused_{false};
+    float elapsedPlayTime_{0.0f};
+    bool pendingTap_{false};
+    uint32_t selectedEntityId_{0};
+    QualityPreset quality_{QualityPreset::Low};
+
+    std::deque<std::string> undoStack_;
+    std::deque<std::string> redoStack_;
+    std::vector<std::string> consoleLogs_;
+    RenderStats lastStats_;
+    float smoothedFps_{60.0f};
+    std::mutex mutex_;
+
+    void log(const std::string& msg);
+};
+
+} // namespace zeronex
+-----------------------
+// engine/src/engine.cpp
+#include "zeronex/engine.hpp"
+#include <algorithm>
+#include <cmath>
+#include <fstream>
+
+namespace zeronex {
+
+Engine::Engine(std::unique_ptr<IRenderer> renderer)
+    : renderer_(std::move(renderer)) {
+    scene_ = Scene::create_default_hybrid_demo();
+    if (!scene_.entities.empty()) {
+        selectedEntityId_ = scene_.entities[1 < scene_.entities.size() ? 1 : 0].id;
+    }
+}
+
+bool Engine::init(bool isLowRamDevice) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    quality_ = isLowRamDevice ? QualityPreset::Low : QualityPreset::Medium;
+    bool ok = renderer_->initialize();
+    renderer_->set_quality(quality_);
+    log(isLowRamDevice
+        ? "[ZeroNex] Initialized in Low-RAM mode (PowerVR/3GB profile, 0.75x scale)."
+        : "[ZeroNex] Initialized in Medium profile.");
+    return ok;
+}
+
+void Engine::resize(int width, int height) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    renderer_->resize(width, height);
+}
+
+void Engine::shutdown() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    renderer_->shutdown();
+}
+
+void Engine::log(const std::string& msg) {
+    consoleLogs_.push_back(msg);
+    if (consoleLogs_.size() > 80) consoleLogs_.pop_front();
+}
+
+void Engine::push_undo_snapshot() {
+    undoStack_.push_back(scene_.to_json().dump());
+    if (undoStack_.size() > 25) undoStack_.pop_front();
+    redoStack_.clear();
+}
+
+bool Engine::undo() {
+    if (playing_ || undoStack_.empty()) return false;
+    redoStack_.push_back(scene_.to_json().dump());
+    auto parsed = JsonParser::parse(undoStack_.back());
+    undoStack_.pop_back();
+    if (!parsed) return false;
+    scene_ = Scene::from_json(*parsed);
+    return true;
+}
+
+bool Engine::redo() {
+    if (playing_ || redoStack_.empty()) return false;
+    undoStack_.push_back(scene_.to_json().dump());
+    auto parsed = JsonParser::parse(redoStack_.back());
+    redoStack_.pop_back();
+    if (!parsed) return false;
+    scene_ = Scene::from_json(*parsed);
+    return true;
+}
+
+void Engine::on_touch(int action, float /*x*/, float /*y*/) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (action == 0) { // ACTION_DOWN
+        pendingTap_ = true;
+    }
+}
+
+void Engine::apply_logic(float dt, const std::vector<CollisionEvent>& collisions, bool tapped) {
+    for (auto& e : scene_.entities) {
+        if (!e.active) continue;
+        bool collided = false;
+        for (const auto& c : collisions) {
+            if (c.entityA == e.id || c.entityB == e.id) {
+                collided = true;
+                break;
+            }
+        }
+
+        for (const auto& r : e.logic) {
+            const bool fire =
+                (r.trigger == "OnUpdate") ||
+                (r.trigger == "OnTouchTap" && tapped) ||
+                (r.trigger == "OnCollision" && collided);
+            if (!fire) continue;
+
+            if (r.action == "RotateY") {
+                e.rotation.y += r.paramA * dt;
+            } else if (r.action == "JumpImpulse") {
+                e.velocity.y = r.paramA;
+            } else if (r.action == "MoveHorizontal") {
+                e.position.x += r.paramA * dt;
+            } else if (r.action == "PatrolX") {
+                const float center = r.paramA;
+                const float amp = r.paramB;
+                e.position.x = center + std::sin(elapsedPlayTime_ * 1.8f) * amp;
+            } else if (r.action == "BounceColor") {
+                e.color.r = 1.0f - e.color.r;
+                e.color.b = 0.4f + 0.5f * std::sin(elapsedPlayTime_ * 4.0f);
+            }
+        }
+    }
+}
+
+long Engine::read_rss_kb() const {
+    std::ifstream f("/proc/self/statm");
+    long sizePages = 0, residentPages = 0;
+    if (f >> sizePages >> residentPages) {
+        return residentPages * 4; // 4 KB page size on ARM64 Android/Linux
+    }
+    return 0;
+}
+
+std::string Engine::step(float dt) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const float safeDt = std::clamp(dt, 0.001f, 0.05f);
+    smoothedFps_ = smoothedFps_ * 0.9f + (1.0f / safeDt) * 0.1f;
+
+    const bool tapNow = pendingTap_;
+    pendingTap_ = false;
+
+    if (playing_ && !paused_) {
+        elapsedPlayTime_ += safeDt;
+        auto events = physics_.step(scene_, safeDt);
+        apply_logic(safeDt, events, tapNow);
+    }
+
+    lastStats_ = renderer_->render(scene_, selectedEntityId_);
+
+    JsonObject status;
+    status["fps"] = static_cast<int>(smoothedFps_ + 0.5f);
+    status["drawCalls"] = static_cast<int>(lastStats_.drawCalls);
+    status["entities"] = static_cast<int>(scene_.entities.size());
+    status["rssKb"] = static_cast<int>(read_rss_kb());
+    status["playing"] = playing_;
+    status["paused"] = paused_;
+    status["selectedId"] = static_cast<int>(selectedEntityId_);
+
+    JsonArray logs;
+    for (const auto& l : consoleLogs_) logs.push_back(l);
+    status["logs"] = std::move(logs);
+    consoleLogs_.clear();
+
+    return JsonValue(std::move(status)).dump();
+}
+
+std::string Engine::dispatch_json(const std::string& cmdJson) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto parsed = JsonParser::parse(cmdJson);
+    if (!parsed || !parsed->is_object()) {
+        return JsonValue(JsonObject{{"ok", false}, {"error", "Invalid JSON"}}).dump();
+    }
+
+    const std::string cmd = parsed->get("cmd").as_string();
+    JsonObject res;
+    res["ok"] = true;
+
+    if (cmd == "get_scene") {
+        res["scene"] = scene_.to_json();
+    } else if (cmd == "load_scene") {
+        if (!playing_) push_undo_snapshot();
+        scene_ = Scene::from_json(parsed->get("scene"));
+        selectedEntityId_ = scene_.entities.empty() ? 0 : scene_.entities.front().id;
+        log("[Scene] Loaded '" + scene_.name + "' (" + std::to_string(scene_.entities.size()) + " entities).");
+    } else if (cmd == "new_demo_scene") {
+        if (!playing_) push_undo_snapshot();
+        scene_ = Scene::create_default_hybrid_demo();
+        selectedEntityId_ = scene_.entities.size() > 1 ? scene_.entities[1].id : 1;
+        log("[Scene] Reset to NeonHopperDemo.");
+    } else if (cmd == "select_entity") {
+        selectedEntityId_ = static_cast<uint32_t>(parsed->get("id").as_int(0));
+    } else if (cmd == "add_entity") {
+        if (playing_) {
+            res["ok"] = false;
+            res["error"] = "Stop runtime before editing hierarchy.";
+        } else {
+            push_undo_snapshot();
+            std::string name = parsed->get("name").as_string("NewObject");
+            std::string kindStr = parsed->get("kind").as_string("Box3D");
+            PrimitiveKind kind = kindStr == "Sprite2D" ? PrimitiveKind::Sprite2D : PrimitiveKind::Box3D;
+            Entity& e = scene_.add_entity(name, kind);
+            e.position = {0.0f, 1.5f, 0.0f};
+            e.bodyType = BodyType::Dynamic;
+            selectedEntityId_ = e.id;
+            log("[Hierarchy] Added " + e.name + " (#" + std::to_string(e.id) + ")");
+            res["entityId"] = static_cast<int>(e.id);
+        }
+    } else if (cmd == "delete_selected") {
+        if (!playing_ && selectedEntityId_ != 0) {
+            push_undo_snapshot();
+            if (scene_.remove_entity(selectedEntityId_)) {
+                log("[Hierarchy] Removed entity #" + std::to_string(selectedEntityId_));
+                selectedEntityId_ = scene_.entities.empty() ? 0 : scene_.entities.front().id;
+            }
+        }
+    } else if (cmd == "update_entity") {
+        uint32_t id = static_cast<uint32_t>(parsed->get("id").as_int(0));
+        if (Entity* e = scene_.find_by_id(id)) {
+            if (!playing_) push_undo_snapshot();
+            if (!parsed->get("name").is_null()) e->name = parsed->get("name").as_string(e->name);
+            if (auto* p = parsed->get("position").as_array(); p && p->size() >= 3) {
+                e->position = {(*p)[0].as_float(), (*p)[1].as_float(), (*p)[2].as_float()};
+            }
+            if (auto* s = parsed->get("scale").as_array(); s && s->size() >= 3) {
+                e->scale = {(*s)[0].as_float(1.0f), (*s)[1].as_float(1.0f), (*s)[2].as_float(1.0f)};
+            }
+            if (!parsed->get("bodyType").is_null()) {
+                std::string bt = parsed->get("bodyType").as_string("None");
+                if (bt == "Static") e->bodyType = BodyType::Static;
+                else if (bt == "Dynamic") e->bodyType = BodyType::Dynamic;
+                else if (bt == "Kinematic") e->bodyType = BodyType::Kinematic;
+                else e->bodyType = BodyType::None;
+            }
+        }
+    } else if (cmd == "add_logic_rule") {
+        uint32_t id = static_cast<uint32_t>(parsed->get("id").as_int(0));
+        if (Entity* e = scene_.find_by_id(id)) {
+            if (!playing_) push_undo_snapshot();
+            e->logic.push_back({
+                parsed->get("trigger").as_string("OnUpdate"),
+                parsed->get("action").as_string("RotateY"),
+                parsed->get("paramA").as_float(45.0f),
+                parsed->get("paramB").as_float(0.0f)
+            });
+            log("[Logic] Attached rule to " + e->name);
+        }
+    } else if (cmd == "play") {
+        if (!playing_) {
+            editSnapshot_ = scene_;
+            playing_ = true;
+            paused_ = false;
+            elapsedPlayTime_ = 0.0f;
+            log("[Runtime] PLAY started.");
+        } else {
+            paused_ = false;
+        }
+    } else if (cmd == "pause") {
+        if (playing_) {
+            paused_ = !paused_;
+            log(paused_ ? "[Runtime] PAUSED." : "[Runtime] RESUMED.");
+        }
+    } else if (cmd == "stop") {
+        if (playing_) {
+            scene_ = editSnapshot_;
+            playing_ = false;
+            paused_ = false;
+            log("[Runtime] STOPPED. Scene restored to edit state.");
+        }
+    } else if (cmd == "undo") {
+        res["ok"] = undo();
+    } else if (cmd == "redo") {
+        res["ok"] = redo();
+    } else if (cmd == "set_quality") {
+        int q = std::clamp(parsed->get("preset").as_int(1), 0, 4);
+        quality_ = static_cast<QualityPreset>(q);
+        renderer_->set_quality(quality_);
+        log("[Renderer] Quality preset set to " + std::to_string(q));
+    } else {
+        res["ok"] = false;
+        res["error"] = "Unknown command: " + cmd;
+    }
+
+    res["scene"] = scene_.to_json();
+    return JsonValue(std::move(res)).dump();
+}
+
+} // namespace zeronex
+------------------------
+engine/src/jni_bridge.cpp
+
+#include "zeronex/engine.hpp"
+#include <jni.h>
+#include <memory>
+#include <string>
+
+namespace zeronex {
+IRenderer* create_gles3_renderer();
+}
+
+namespace {
+std::unique_ptr<zeronex::Engine> g_engine;
+
+std::string jstr_to_cpp(JNIEnv* env, jstring s) {
+    if (!s) return "";
+    const char* chars = env->GetStringUTFChars(s, nullptr);
+    std::string out(chars ? chars : "");
+    if (chars) env->ReleaseStringUTFChars(s, chars);
+    return out;
+}
+} // namespace
+
+extern "C" {
+
+JNIEXPORT jboolean JNICALL
+Java_com_zeronex_engine_NativeEngine_nativeInit(JNIEnv* /*env*/, jobject /*thiz*/, jboolean isLowRam) {
+    if (!g_engine) {
+        g_engine = std::make_unique<zeronex::Engine>(
+            std::unique_ptr<zeronex::IRenderer>(zeronex::create_gles3_renderer())
+        );
+    }
+    return g_engine->init(isLowRam == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_zeronex_engine_NativeEngine_nativeResize(JNIEnv* /*env*/, jobject /*thiz*/, jint w, jint h) {
+    if (g_engine) g_engine->resize(w, h);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_zeronex_engine_NativeEngine_nativeStep(JNIEnv* env, jobject /*thiz*/, jfloat dt) {
+    if (!g_engine) return env->NewStringUTF("{}");
+    std::string status = g_engine->step(dt);
+    return env->NewStringUTF(status.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_zeronex_engine_NativeEngine_nativeDispatchJson(JNIEnv* env, jobject /*thiz*/, jstring jsonCmd) {
+    if (!g_engine) return env->NewStringUTF("{\"ok\":false,\"error\":\"Engine not initialized\"}");
+    std::string resp = g_engine->dispatch_json(jstr_to_cpp(env, jsonCmd));
+    return env->NewStringUTF(resp.c_str());
+}
+
+JNIEXPORT void JNICALL
+Java_com_zeronex_engine_NativeEngine_nativeTouch(JNIEnv* /*env*/, jobject /*thiz*/, jint action, jfloat x, jfloat y) {
+    if (g_engine) g_engine->on_touch(action, x, y);
+}
+
+JNIEXPORT void JNICALL
+Java_com_zeronex_engine_NativeEngine_nativeShutdown(JNIEnv* /*env*/, jobject /*thiz*/) {
+    if (g_engine) g_engine->shutdown();
+}
+
+} // extern "C"
+--------------------------------
+engine/tests/engine_tests.cpp
+
+#include "zeronex/engine.hpp"
+#include <cassert>
+#include <iostream>
+#include <memory>
+
+int main() {
+    using namespace zeronex;
+
+    Engine engine(std::make_unique<NullRenderer>());
+    assert(engine.init(true));
+
+    // 1. Default demo scene exists and serializes cleanly
+    auto initResp = JsonParser::parse(engine.dispatch_json("{\"cmd\":\"get_scene\"}"));
+    assert(initResp && initResp->get("ok").as_bool());
+    assert(engine.active_scene().entities.size() >= 3);
+
+    // 2. Add entity + Undo + Redo
+    size_t countBefore = engine.active_scene().entities.size();
+    auto addResp = JsonParser::parse(engine.dispatch_json("{\"cmd\":\"add_entity\",\"name\":\"TestCube\",\"kind\":\"Box3D\"}"));
+    assert(addResp && addResp->get("ok").as_bool());
+    assert(engine.active_scene().entities.size() == countBefore + 1);
+    assert(engine.undo());
+    assert(engine.active_scene().entities.size() == countBefore);
+    assert(engine.redo());
+    assert(engine.active_scene().entities.size() == countBefore + 1);
+
+    // 3. Runtime physics gravity + Play/Stop state snapshot restoration
+    float startY = engine.active_scene().entities[1].position.y;
+    engine.dispatch_json("{\"cmd\":\"play\"}");
+    assert(engine.is_playing());
+    for (int i = 0; i < 30; ++i) {
+        engine.step(0.016f);
+    }
+    assert(engine.active_scene().entities[1].position.y != startY);
+
+    engine.dispatch_json("{\"cmd\":\"stop\"}");
+    assert(!engine.is_playing());
+    assert(engine.active_scene().entities[1].position.y == startY);
+
+    engine.shutdown();
+    std::cout << "All ZeroNex C++20 core tests passed.\n";
+    return 0;
+}
+--------------------------------
+android/settings.gradle.kts
+
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+rootProject.name = "ZeroNex"
+include(":app")
+-------------------
+android/build.gradle.kts
+
+plugins {
+    id("com.android.application") version "8.5.2" apply false
+    id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+}
+---------------------
+android/app/build.gradle.kts
+
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+    namespace = "com.zeronex.engine"
+    compileSdk = 34
+
+    defaultConfig {
+        applicationId = "com.zeronex.engine"
+        minSdk = 24
+        targetSdk = 34
+        versionCode = 1
+        versionName = "1.0.0-alpha"
+
+        ndk {
+            // Oppo A16e (Helio P22 Cortex-A53) runs 64-bit arm64-v8a
+            abiFilters += listOf("arm64-v8a")
+        }
+
+        externalNativeBuild {
+            cmake {
+                cppFlags += listOf("-std=c++20", "-O2", "-Wall")
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("../../engine/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+}
+
+dependencies {
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.appcompat:appcompat:1.7.0")
+}
+------------------------
+android/app/src/main/AndroidManifest.xml
+
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+
+    <application
+        android:allowBackup="true"
+        android:label="ZeroNex Engine"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.AppCompat.NoActionBar">
+        <activity
+            android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+------------------------
+android/app/src/main/java/com/zeronex/engine/NativeEngine.kt
+
+package com.zeronex.engine
+
+object NativeEngine {
+    init {
+        System.loadLibrary("zeronex_android")
+    }
+
+    external fun nativeInit(isLowRamDevice: Boolean): Boolean
+    external fun nativeResize(width: Int, height: Int)
+    external fun nativeStep(deltaSec: Float): String
+    external fun nativeDispatchJson(jsonCommand: String): String
+    external fun nativeTouch(action: Int, x: Float, y: Float)
+    external fun nativeShutdown()
+}
+------------------------
+android/app/src/main/java/com/zeronex/engine/ProjectStorage.kt
+
+package com.zeronex.engine
+
+import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+class ProjectStorage(private val context: Context) {
+    private val projectsDir = File(context.filesDir, "ZeroNexProjects").apply { mkdirs() }
+
+    private fun sanitize(name: String): String =
+        name.replace(Regex("[^A-Za-z0-9_\\-]"), "_").ifBlank { "UntitledProject" }
+
+    fun listProjects(): String {
+        val arr = JSONArray()
+        projectsDir.listFiles { f -> f.isDirectory }?.sortedBy { it.name }?.forEach { dir ->
+            val manifest = File(dir, "project.znx.json")
+            val obj = JSONObject()
+            obj.put("name", dir.name)
+            obj.put("hasScene", File(dir, "main_scene.json").exists())
+            obj.put("updatedAt", manifest.lastModified())
+            arr.put(obj)
+        }
+        return arr.toString()
+    }
+
+    fun saveProject(projectName: String, sceneJson: String): String {
+        val safe = sanitize(projectName)
+        val dir = File(projectsDir, safe).apply { mkdirs() }
+        val sceneFile = File(dir, "main_scene.json")
+        if (sceneFile.exists()) {
+            sceneFile.copyTo(File(dir, "main_scene.json.bak"), overwrite = true)
+        }
+        sceneFile.writeText(sceneJson)
+
+        val meta = JSONObject().apply {
+            put("engine", "ZeroNex")
+            put("version", "1.0.0")
+            put("name", safe)
+            put("entryScene", "main_scene.json")
+        }
+        File(dir, "project.znx.json").writeText(meta.toString(2))
+        return JSONObject().put("ok", true).put("path", dir.absolutePath).toString()
+    }
+
+    fun loadProject(projectName: String): String {
+        val safe = sanitize(projectName)
+        val sceneFile = File(File(projectsDir, safe), "main_scene.json")
+        return if (sceneFile.exists()) {
+            JSONObject().put("ok", true).put("scene", JSONObject(sceneFile.readText())).toString()
+        } else {
+            JSONObject().put("ok", false).put("error", "Project not found").toString()
+        }
+    }
+
+    fun exportProjectBundle(projectName: String): String {
+        val safe = sanitize(projectName)
+        val dir = File(projectsDir, safe)
+        if (!dir.exists()) {
+            return JSONObject().put("ok", false).put("error", "Save project before exporting.").toString()
+        }
+        val exportDir = File(context.getExternalFilesDir(null) ?: context.filesDir, "ZeroNexExports").apply { mkdirs() }
+        val zipFile = File(exportDir, "$safe.znxbundle")
+        ZipOutputStream(zipFile.outputStream()).use { zos ->
+            dir.listFiles()?.forEach { file ->
+                if (file.isFile && !file.name.endsWith(".bak")) {
+                    zos.putNextEntry(ZipEntry(file.name))
+                    file.inputStream().use { it.copyTo(zos) }
+                    zos.closeEntry()
+                }
+            }
+        }
+        return JSONObject().put("ok", true).put("bundlePath", zipFile.absolutePath).toString()
+    }
+}
+--------------------------
+android/app/src/main/java/com/zeronex/engine/MainActivity.kt
+
+package com.zeronex.engine
+
+import android.annotation.SuppressLint
+import android.app.ActivityManager
+import android.content.Context
+import android.opengl.GLSurfaceView
+import android.os.Bundle
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.webkit.JavascriptInterface
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.LinearLayout
+import androidx.appcompat.app.AppCompatActivity
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var glView: GLSurfaceView
+    private lateinit var webView: WebView
+    private lateinit var storage: ProjectStorage
+    private var lastFrameMs: Long = 0L
+    private var lastHudUpdateMs: Long = 0L
+
+    @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        storage = ProjectStorage(this)
+
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val memInfo = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(memInfo)
+        val isLowRam = am.isLowRamDevice || memInfo.totalMem <= 3_800_000_000L
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0xFF0A0F18.toInt())
+        }
+
+        glView = GLSurfaceView(this).apply {
+            setEGLContextClientVersion(3)
+            preserveEGLContextOnPause = true
+            setRenderer(object : GLSurfaceView.Renderer {
+                override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+                    NativeEngine.nativeInit(isLowRam)
+                    lastFrameMs = SystemClock.elapsedRealtime()
+                }
+
+                override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+                    NativeEngine.nativeResize(width, height)
+                }
+
+                override fun onDrawFrame(gl: GL10?) {
+                    val now = SystemClock.elapsedRealtime()
+                    val dt = ((now - lastFrameMs).coerceIn(1L, 50L)) / 1000.0f
+                    lastFrameMs = now
+                    val statusJson = NativeEngine.nativeStep(dt)
+
+                    if (now - lastHudUpdateMs >= 200L) {
+                        lastHudUpdateMs = now
+                        runOnUiThread {
+                            webView.evaluateJavascript("window.onEngineStatus && window.onEngineStatus($statusJson);", null)
+                        }
+                    }
+                }
+            })
+            setOnTouchListener { _, event ->
+                val action = event.actionMasked
+                val x = event.x
+                val y = event.y
+                queueEvent { NativeEngine.nativeTouch(action, x, y) }
+                true
+            }
+        }
+
+        webView = WebView(this).apply {
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.allowFileAccess = true
+            webViewClient = WebViewClient()
+            addJavascriptInterface(EditorBridge(), "ZeroNexBridge")
+            loadUrl("file:///android_asset/editor/index.html")
+        }
+
+        // Split touch layout: Native 60 FPS GL Viewport on top (45%), Touch Editor Drawer below (55%)
+        root.addView(glView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.45f))
+        root.addView(webView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.55f))
+        setContentView(root)
+    }
+
+    inner class EditorBridge {
+        @JavascriptInterface
+        fun dispatchEngine(cmdJson: String): String {
+            var result = "{\"ok\":false,\"error\":\"Timeout\"}"
+            val latch = CountDownLatch(1)
+            glView.queueEvent {
+                result = NativeEngine.nativeDispatchJson(cmdJson)
+                latch.countDown()
+            }
+            latch.await(1500, TimeUnit.MILLISECONDS)
+            return result
+        }
+
+        @JavascriptInterface
+        fun setViewportRatio(ratioPercent: Int) {
+            val clamped = ratioPercent.coerceIn(15, 85) / 100f
+            runOnUiThread {
+                (glView.layoutParams as LinearLayout.LayoutParams).weight = clamped
+                (webView.layoutParams as LinearLayout.LayoutParams).weight = 1f - clamped
+                glView.requestLayout()
+                webView.requestLayout()
+            }
+        }
+
+        @JavascriptInterface
+        fun listProjects(): String = storage.listProjects()
+
+        @JavascriptInterface
+        fun saveProject(name: String, sceneJson: String): String = storage.saveProject(name, sceneJson)
+
+        @JavascriptInterface
+        fun loadProject(name: String): String = storage.loadProject(name)
+
+        @JavascriptInterface
+        fun exportBundle(name: String): String = storage.exportProjectBundle(name)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        glView.onResume()
+    }
+
+    override fun onPause() {
+        glView.onPause()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        glView.queueEvent { NativeEngine.nativeShutdown() }
+        super.onDestroy()
+    }
+}
+--------------------
+android/app/src/main/assets/editor/index.html
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <title>ZeroNex Editor</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">ZERONEX <span class="badge">v1.0</span></div>
+    <div class="hud" id="hud">FPS: -- | RAM: -- MB</div>
+    <div class="controls">
+      <button id="btnPlay" class="accent">Play</button>
+      <button id="btnPause">Pause</button>
+      <button id="btnStop">Stop</button>
+      <button id="btnExpand">View</button>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="scene">Scene</button>
+    <button class="tab" data-tab="inspector">Inspector</button>
+    <button class="tab" data-tab="logic">Nodes</button>
+    <button class="tab" data-tab="projects">Projects</button>
+    <button class="tab" data-tab="console">Console</button>
+  </nav>
+
+  <main class="panels">
+    <section id="tab-scene" class="panel active">
+      <div class="row">
+        <button id="btnAddBox">+ 3D Box</button>
+        <button id="btnAddSprite">+ 2D Sprite</button>
+        <button id="btnDelete" class="danger">Delete</button>
+        <button id="btnUndo">Undo</button>
+        <button id="btnRedo">Redo</button>
+      </div>
+      <ul id="hierarchyList" class="list"></ul>
+    </section>
+
+    <section id="tab-inspector" class="panel">
+      <div id="inspectorForm">Select an entity in the Scene tab.</div>
+    </section>
+
+    <section id="tab-logic" class="panel">
+      <div class="form-grid">
+        <label>Trigger
+          <select id="logicTrigger">
+            <option value="OnUpdate">OnUpdate</option>
+            <option value="OnTouchTap">OnTouchTap</option>
+            <option value="OnCollision">OnCollision</option>
+          </select>
+        </label>
+        <label>Action
+          <select id="logicAction">
+            <option value="RotateY">RotateY (deg/s)</option>
+            <option value="JumpImpulse">JumpImpulse (vy)</option>
+            <option value="MoveHorizontal">MoveHorizontal (vx)</option>
+            <option value="PatrolX">PatrolX (center, amp)</option>
+            <option value="BounceColor">BounceColor</option>
+          </select>
+        </label>
+        <label>Param A <input id="logicParamA" type="number" step="0.1" value="60" /></label>
+        <label>Param B <input id="logicParamB" type="number" step="0.1" value="1.5" /></label>
+      </div>
+      <button id="btnAttachLogic" class="accent">Attach Node Rule to Selected</button>
+      <ul id="logicList" class="list"></ul>
+    </section>
+
+    <section id="tab-projects" class="panel">
+      <div class="row">
+        <input id="projectName" type="text" value="NeonHopperDemo" placeholder="Project name" />
+        <button id="btnSaveProject" class="accent">Save Local</button>
+        <button id="btnExportBundle">Export .znxbundle</button>
+      </div>
+      <div class="row">
+        <label>Oppo A16e Quality
+          <select id="qualitySelect">
+            <option value="0">Very Low (0.60x)</option>
+            <option value="1" selected>Low (0.75x - 3GB Target)</option>
+            <option value="2">Medium (0.85x)</option>
+            <option value="3">High (1.00x)</option>
+          </select>
+        </label>
+      </div>
+      <ul id="projectList" class="list"></ul>
+    </section>
+
+    <section id="tab-console" class="panel">
+      <pre id="consoleLog"></pre>
+    </section>
+  </main>
+
+  <script src="editor.js"></script>
+</body>
+</html>
+----------------------------
+android/app/src/main/assets/editor/style.css
+
+:root {
+  --bg: #0b1019;
+  --panel: #121a28;
+  --border: #1e2d44;
+  --text: #e6f0ff;
+  --muted: #8ea4c8;
+  --accent: #00d4ff;
+  --danger: #ff4d6d;
+}
+* { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+body { margin: 0; background: var(--bg); color: var(--text); display: flex; flex-direction: column; height: 100vh; }
+.topbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; padding: 8px; background: #080d14; border-bottom: 1px solid var(--border); }
+.brand { font-weight: 700; letter-spacing: 0.08em; color: var(--accent); font-size: 14px; }
+.badge { font-size: 11px; color: var(--bg); background: var(--accent); padding: 1px 5px; border-radius: 4px; }
+.hud { font-size: 12px; color: var(--muted); }
+.controls, .row { display: flex; flex-wrap: wrap; gap: 6px; }
+button, input, select {
+  min-height: 40px; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--panel); color: var(--text); font-size: 13px;
+}
+button.accent { background: var(--accent); color: #041019; font-weight: 700; border-color: var(--accent); }
+button.danger { border-color: var(--danger); color: var(--danger); }
+.tabs { display: flex; background: #0e1522; border-bottom: 1px solid var(--border); overflow-x: auto; }
+.tab { flex: 1; border: none; border-radius: 0; background: transparent; color: var(--muted); font-weight: 600; }
+.tab.active { color: var(--accent); border-bottom: 2px solid var(--accent); }
+.panels { flex: 1; overflow-y: auto; padding: 10px; }
+.panel { display: none; }
+.panel.active { display: block; }
+.list { list-style: none; padding: 0; margin: 10px 0 0; display: flex; flex-direction: column; gap: 6px; }
+.list li { padding: 10px; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; display: flex; justify-content: space-between; }
+.list li.selected { border-color: var(--accent); }
+.form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 10px; }
+label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+#consoleLog { margin: 0; white-space: pre-wrap; font-family: monospace; font-size: 12px; color: #b7d7ff; }
+---------------------
+android/app/src/main/assets/editor/editor.js
+
+(() => {
+  const bridge = window.ZeroNexBridge || null;
+  let currentScene = { name: "NeonHopperDemo", entities: [] };
+  let selectedId = 0;
+  let expandedViewport = false;
+  const logLines = [];
+
+  function appendLog(line) {
+    logLines.push(line);
+    if (logLines.length > 100) logLines.shift();
+    document.getElementById("consoleLog").textContent = logLines.join("\n");
+  }
+
+  function callEngine(payload) {
+    if (!bridge) {
+      appendLog("[WebPreview] ZeroNexBridge unavailable outside Android host.");
+      return { ok: false };
+    }
+    const resp = JSON.parse(bridge.dispatchEngine(JSON.stringify(payload)));
+    if (resp.scene) {
+      currentScene = resp.scene;
+      renderHierarchy();
+      renderInspector();
+      renderLogic();
+    }
+    return resp;
+  }
+
+  window.onEngineStatus = (status) => {
+    const ramMb = status.rssKb ? (status.rssKb / 1024).toFixed(1) : "--";
+    document.getElementById("hud").textContent =
+      `FPS: ${status.fps ?? "--"} | DC: ${status.drawCalls ?? "--"} | RAM: ${ramMb} MB`;
+    if (status.selectedId) selectedId = status.selectedId;
+    if (Array.isArray(status.logs)) {
+      status.logs.forEach(appendLog);
+    }
+  };
+
+  function getSelected() {
+    return (currentScene.entities || []).find(e => e.id === selectedId) || null;
+  }
+
+  function renderHierarchy() {
+    const ul = document.getElementById("hierarchyList");
+    ul.innerHTML = "";
+    (currentScene.entities || []).forEach(e => {
+      const li = document.createElement("li");
+      li.className = e.id === selectedId ? "selected" : "";
+      li.innerHTML = `<span>${e.name} (#${e.id})</span><small>${e.kind} · ${e.bodyType}</small>`;
+      li.onclick = () => {
+        selectedId = e.id;
+        callEngine({ cmd: "select_entity", id: e.id });
+      };
+      ul.appendChild(li);
+    });
+  }
+
+  function renderInspector() {
+    const box = document.getElementById("inspectorForm");
+    const e = getSelected();
+    if (!e) {
+      box.textContent = "Select an entity in the Scene tab.";
+      return;
+    }
+    box.innerHTML = `
+      <div class="form-grid">
+        <label>Name <input id="insName" value="${e.name}" /></label>
+        <label>Physics Body
+          <select id="insBody">
+            ${["None","Static","Dynamic","Kinematic"].map(b => `<option ${e.bodyType===b?"selected":""}>${b}</option>`).join("")}
+          </select>
+        </label>
+        <label>Pos X <input id="insPx" type="number" step="0.2" value="${e.position[0]}" /></label>
+        <label>Pos Y <input id="insPy" type="number" step="0.2" value="${e.position[1]}" /></label>
+        <label>Scale X <input id="insSx" type="number" step="0.2" value="${e.scale[0]}" /></label>
+        <label>Scale Y <input id="insSy" type="number" step="0.2" value="${e.scale[1]}" /></label>
+      </div>
+      <button id="btnApplyInspector" class="accent">Apply Transform & Physics</button>
+    `;
+    document.getElementById("btnApplyInspector").onclick = () => {
+      callEngine({
+        cmd: "update_entity",
+        id: e.id,
+        name: document.getElementById("insName").value,
+        bodyType: document.getElementById("insBody").value,
+        position: [
+          parseFloat(document.getElementById("insPx").value) || 0,
+          parseFloat(document.getElementById("insPy").value) || 0,
+          e.position[2]
+        ],
+        scale: [
+          parseFloat(document.getElementById("insSx").value) || 1,
+          parseFloat(document.getElementById("insSy").value) || 1,
+          e.scale[2]
+        ]
+      });
+    };
+  }
+
+  function renderLogic() {
+    const ul = document.getElementById("logicList");
+    ul.innerHTML = "";
+    const e = getSelected();
+    if (!e) return;
+    (e.logic || []).forEach(r => {
+      const li = document.createElement("li");
+      li.textContent = `${r.trigger} -> ${r.action} (${r.paramA}, ${r.paramB})`;
+      ul.appendChild(li);
+    });
+  }
+
+  function refreshProjects() {
+    if (!bridge) return;
+    const list = JSON.parse(bridge.listProjects());
+    const ul = document.getElementById("projectList");
+    ul.innerHTML = "";
+    list.forEach(p => {
+      const li = document.createElement("li");
+      li.innerHTML = `<span>${p.name}</span><button>Open</button>`;
+      li.querySelector("button").onclick = () => {
+        const loaded = JSON.parse(bridge.loadProject(p.name));
+        if (loaded.ok) {
+          document.getElementById("projectName").value = p.name;
+          callEngine({ cmd: "load_scene", scene: loaded.scene });
+        }
+      };
+      ul.appendChild(li);
+    });
+  }
+
+  document.querySelectorAll(".tab").forEach(btn => {
+    btn.onclick = () => {
+      document.querySelectorAll(".tab, .panel").forEach(el => el.classList.remove("active"));
+      btn.classList.add("active");
+      document.getElementById(`tab-${btn.dataset.tab}`).classList.add("active");
+      if (btn.dataset.tab === "projects") refreshProjects();
+    };
+  });
+
+  document.getElementById("btnPlay").onclick = () => callEngine({ cmd: "play" });
+  document.getElementById("btnPause").onclick = () => callEngine({ cmd: "pause" });
+  document.getElementById("btnStop").onclick = () => callEngine({ cmd: "stop" });
+  document.getElementById("btnExpand").onclick = () => {
+    expandedViewport = !expandedViewport;
+    if (bridge) bridge.setViewportRatio(expandedViewport ? 72 : 45);
+  };
+
+  document.getElementById("btnAddBox").onclick = () => callEngine({ cmd: "add_entity", name: "Cube", kind: "Box3D" });
+  document.getElementById("btnAddSprite").onclick = () => callEngine({ cmd: "add_entity", name: "Sprite", kind: "Sprite2D" });
+  document.getElementById("btnDelete").onclick = () => callEngine({ cmd: "delete_selected" });
+  document.getElementById("btnUndo").onclick = () => callEngine({ cmd: "undo" });
+  document.getElementById("btnRedo").onclick = () => callEngine({ cmd: "redo" });
+
+  document.getElementById("btnAttachLogic").onclick = () => {
+    if (!selectedId) return;
+    callEngine({
+      cmd: "add_logic_rule",
+      id: selectedId,
+      trigger: document.getElementById("logicTrigger").value,
+      action: document.getElementById("logicAction").value,
+      paramA: parseFloat(document.getElementById("logicParamA").value) || 0,
+      paramB: parseFloat(document.getElementById("logicParamB").value) || 0
+    });
+  };
+
+  document.getElementById("qualitySelect").onchange = (ev) => {
+    callEngine({ cmd: "set_quality", preset: parseInt(ev.target.value, 10) });
+  };
+
+  document.getElementById("btnSaveProject").onclick = () => {
+    if (!bridge) return;
+    const name = document.getElementById("projectName").value;
+    const res = JSON.parse(bridge.saveProject(name, JSON.stringify(currentScene)));
+    appendLog(res.ok ? `[Project] Saved to ${res.path}` : `[Project] Error: ${res.error}`);
+    refreshProjects();
+  };
+
+  document.getElementById("btnExportBundle").onclick = () => {
+    if (!bridge) return;
+    const name = document.getElementById("projectName").value;
+    const res = JSON.parse(bridge.exportBundle(name));
+    appendLog(res.ok ? `[Export] Bundle created: ${res.bundlePath}` : `[Export] Error: ${res.error}`);
+  };
+
+  setTimeout(() => callEngine({ cmd: "get_scene" }), 150);
+})();
+----------------------------
+
+Step 1: Run Native C++20 Core Unit Tests (Desktop)
+Bash
+cmake -S engine -B build-tests
+cmake --build build-tests
+ctest --test-dir build-tests --output-on-failure
+Step 2: Build the Oppo A16e arm64-v8a APK
+Bash
+cd android
+./gradlew assembleDebug
+(On Windows PowerShell: .\gradlew.bat assembleDebug)
+Step 3: Install on Oppo A16e via ADB
+Bash
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+

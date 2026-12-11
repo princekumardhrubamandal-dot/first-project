@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <title>ZeroNex Editor</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">ZERONEX <span class="badge">v1.0</span></div>
+    <div class="hud" id="hud">FPS: -- | RAM: -- MB</div>
+    <div class="controls">
+      <button id="btnPlay" class="accent">Play</button>
+      <button id="btnPause">Pause</button>
+      <button id="btnStop">Stop</button>
+      <button id="btnExpand">View</button>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="scene">Scene</button>
+    <button class="tab" data-tab="inspector">Inspector</button>
+    <button class="tab" data-tab="logic">Nodes</button>
+    <button class="tab" data-tab="projects">Projects</button>
+    <button class="tab" data-tab="console">Console</button>
+  </nav>
+
+  <main class="panels">
+    <section id="tab-scene" class="panel active">
+      <div class="row">
+        <button id="btnAddBox">+ 3D Box</button>
+        <button id="btnAddSprite">+ 2D Sprite</button>
+        <button id="btnDelete" class="danger">Delete</button>
+        <button id="btnUndo">Undo</button>
+        <button id="btnRedo">Redo</button>
+      </div>
+      <ul id="hierarchyList" class="list"></ul>
+    </section>
+
+    <section id="tab-inspector" class="panel">
+      <div id="inspectorForm">Select an entity in the Scene tab.</div>
+    </section>
+
+    <section id="tab-logic" class="panel">
+      <div class="form-grid">
+        <label>Trigger
+          <select id="logicTrigger">
+            <option value="OnUpdate">OnUpdate</option>
+            <option value="OnTouchTap">OnTouchTap</option>
+            <option value="OnCollision">OnCollision</option>
+          </select>
+        </label>
+        <label>Action
+          <select id="logicAction">
+            <option value="RotateY">RotateY (deg/s)</option>
+            <option value="JumpImpulse">JumpImpulse (vy)</option>
+            <option value="MoveHorizontal">MoveHorizontal (vx)</option>
+            <option value="PatrolX">PatrolX (center, amp)</option>
+            <option value="BounceColor">BounceColor</option>
+          </select>
+        </label>
+        <label>Param A <input id="logicParamA" type="number" step="0.1" value="60" /></label>
+        <label>Param B <input id="logicParamB" type="number" step="0.1" value="1.5" /></label>
+      </div>
+      <button id="btnAttachLogic" class="accent">Attach Node Rule to Selected</button>
+      <ul id="logicList" class="list"></ul>
+    </section>
+
+    <section id="tab-projects" class="panel">
+      <div class="row">
+        <input id="projectName" type="text" value="NeonHopperDemo" placeholder="Project name" />
+        <button id="btnSaveProject" class="accent">Save Local</button>
+        <button id="btnExportBundle">Export .znxbundle</button>
+      </div>
+      <div class="row">
+        <label>Oppo A16e Quality
+          <select id="qualitySelect">
+            <option value="0">Very Low (0.60x)</option>
+            <option value="1" selected>Low (0.75x - 3GB Target)</option>
+            <option value="2">Medium (0.85x)</option>
+            <option value="3">High (1.00x)</option>
+          </select>
+        </label>
+      </div>
+      <ul id="projectList" class="list"></ul>
+    </section>
+
+    <section id="tab-console" class="panel">
+      <pre id="consoleLog"></pre>
+    </section>
+  </main>
+
+  <script src="editor.js"></script>
+</body>
+</html>
