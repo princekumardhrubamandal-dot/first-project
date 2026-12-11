@@ -36,7 +36,7 @@ void Engine::shutdown() {
 
 void Engine::log(const std::string& msg) {
     consoleLogs_.push_back(msg);
-    if (consoleLogs_.size() > 80) consoleLogs_.pop_front();
+    if (consoleLogs_.size() > 80) consoleLogs_.erase(consoleLogs_.begin());
 }
 
 void Engine::push_undo_snapshot() {
